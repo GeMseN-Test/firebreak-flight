@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIREBREAK — Last Flight Before Dark</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#101a33;font-family:Arial,Geneva,sans-serif}
+#cv{display:block;width:100vw;height:100vh}
+#help{position:fixed;left:12px;bottom:12px;max-width:290px;color:#dff6ff;background:rgba(8,18,38,.72);
+border:1px solid #49f5ff;border-radius:10px;padding:8px 12px;font-size:11px;line-height:1.5;z-index:5}
+#help b{color:#ffd23f}
+button{position:fixed;right:12px;bottom:12px;z-index:6;background:#ff5a16;color:#fff;border:0;
+border-radius:10px;padding:12px 18px;font-size:16px;font-weight:bold;cursor:pointer}
+</style></head><body>
+<canvas id="cv"></canvas>
+<div id="help"><b>FIREBREAK</b> · W/S pitch · A/D roll · Shift boost · <b>Space</b> drop water ·
+X half/full · fly low over the lake to scoop · G gear · C camera · P pause · R restart · M mute</div>
+<button id="startBtn">▶ FLY</button>
+<script>
+"use strict";
+// FIREBREAK — an original firefighting flight game.
+// You pilot a yellow twin-engine water bomber at blue hour: scoop water
+// from the lake, drop it on the wildfires threatening the village, and
+// land on the mountain runway to refuel before dark.
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){DPR=Math.min(2,devicePixelRatio||1);W=innerWidth;H=innerHeight;
+cv.width=W*DPR;cv.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0);}
+addEventListener('resize',resize);resize();
+
+// ---------- world layout (metres, x east, z north) ----------
+const LAKE={x:-900,z:1400,rx:700,rz:420};
+const RUNWAY={x:1500,z:-1600,ang:0.5,len:900,wid:60};
+const VILLAGE={x:700,z:300};
+const fires=[
+ {x:250,z:900,r:260,hp:100,name:'Pine Ridge fire'},
+ {x:950,z:650,r:220,hp:100,name:'Village edge fire'},
+ {x:-250,z:-500,r:300,hp:100,name:'South valley fire'}];
+const gates=[{x:-900,z:1050},{x:-900,z:1750}]; // scoop gates over the lake
+const houses=[];let seed=7;
+function rnd(){seed=(seed*16807)%2147483647;return seed/2147483647;}
+for(let i=0;i<46;i++)houses.push({x:VILLAGE.x+(rnd()-.5)*700,z:VILLAGE.z+(rnd()-.5)*520,
+ w:26+rnd()*30,h:16+rnd()*22,lit:rnd()>.25});
+const trees=[];for(let i=0;i<900;i++){const x=(rnd()-.5)*5600,z=(rnd()-.5)*5600;
+ if(Math.hypot((x-LAKE.x)/LAKE.rx,(z-LAKE.z)/LAKE.rz)<1.15)continue;
+ trees.push({x,z,s:.7+rnd()*.9});}
+function groundH(x,z){ // rolling snowy mountains, flat near lake/village/runway
+ let h=140+120*Math.sin(x*.0009+1.7)*Math.cos(z*.0011)+90*Math.sin((x+z)*.00045);
+ const dLake=Math.hypot((x-LAKE.x)/LAKE.rx,(z-LAKE.z)/LAKE.rz);
+ const dVil=Math.hypot(x-VILLAGE.x,z-VILLAGE.z)/650;
+ const dRun=Math.hypot(x-RUNWAY.x,z-RUNWAY.z)/700;
+ const flat=Math.min(1,Math.max(0,Math.min(dLake-0.8,dVil,dRun)));
+ return h*flat*flat+8*(1-flat);}
+
+// ---------- plane state ----------
+const P={x:-1400,z:-300,y:420,heading:0.65,pitch:0,roll:0,speed:62,throttle:.62,
+ water:6000,half:false,fuel:100,hull:100,gear:false,cam:0,dead:false,landed:false};
+let score=0,msg='Tank full — drop on the Pine Ridge fire!',msgT=9,paused=false,started=false;
+let drops=[],splashes=[],smoke=[],sparks=[],timeLeft=360,shake=0;
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true;
+ if(e.code==='Space'){e.preventDefault();dropWater();}
+ if(e.code==='KeyX')P.half=!P.half;
+ if(e.code==='KeyG')P.gear=!P.gear;
+ if(e.code==='KeyC')P.cam=(P.cam+1)%2;
+ if(e.code==='KeyP')paused=!paused;
+ if(e.code==='KeyM')muted=!muted;
+ if(e.code==='KeyR')location.reload();});
+addEventListener('keyup',e=>keys[e.code]=false);
+
+// ---------- sound (WebAudio, no files) ----------
+let AC=null,engOsc=null,engGain=null,muted=false;
+function audio(){if(AC)return;try{AC=new(window.AudioContext||window.webkitAudioContext)();
+ engOsc=AC.createOscillator();engOsc.type='sawtooth';engGain=AC.createGain();
+ engGain.gain.value=0;const f=AC.createBiquadFilter();f.type='lowpass';f.frequency.value=420;
+ engOsc.connect(f);f.connect(engGain);engGain.connect(AC.destination);engOsc.start();}catch(e){}}
+function beep(fr,dur,type,vol){if(!AC||muted)return;const o=AC.createOscillator(),g=AC.createGain();
+ o.type=type||'sine';o.frequency.value=fr;g.gain.setValueAtTime(vol||.12,AC.currentTime);
+ g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+dur);o.connect(g);g.connect(AC.destination);
+ o.start();o.stop(AC.currentTime+dur);}
+function noiseBurst(dur,vol){if(!AC||muted)return;const n=AC.sampleRate*dur,b=AC.createBuffer(1,n,AC.sampleRate),
+ d=b.getChannelData(0);for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n);
+ const s=AC.createBufferSource();s.buffer=b;const g=AC.createGain();g.gain.value=vol;
+ const f=AC.createBiquadFilter();f.type='bandpass';f.frequency.value=900;
+ s.connect(f);f.connect(g);g.connect(AC.destination);s.start();}
+
+function dropWater(){if(!started||paused||P.dead)return;
+ if(P.water<=0){msg='Tank empty — scoop from the lake!';msgT=3;beep(220,.2,'square',.08);return;}
+ const amt=P.half?Math.min(3000,P.water):P.water;P.water-=amt;
+ drops.push({x:P.x,z:P.z,y:P.y-6,vx:Math.sin(P.heading)*P.speed,vz:Math.cos(P.heading)*P.speed,
+  vy:-4,amt,life:0});noiseBurst(.7,.25);beep(520,.25,'sine',.06);
+ msg='Dropped '+amt.toLocaleString()+' L!';msgT=2.5;}
+
+// ---------- 3D projection (chase / cockpit camera) ----------
+function camPos(){const back=P.cam?2:46,up=P.cam?4:15;
+ return{x:P.x-Math.sin(P.heading)*back,y:P.y+up,z:P.z-Math.cos(P.heading)*back};}
+function project(x,y,z){const c=camPos();
+ let dx=x-c.x,dy=y-c.y,dz=z-c.z;
+ const sh=Math.sin(P.heading),ch=Math.cos(P.heading);
+ let fwd=dx*sh+dz*ch,side=dx*ch-dz*sh;
+ const cp=Math.cos(P.pitch*.55),sp=Math.sin(P.pitch*.55);
+ let up=dy*cp-fwd*sp;fwd=dy*sp+fwd*cp;
+ if(fwd<4)return null;
+ const cr=Math.cos(P.roll*.5),sr=Math.sin(P.roll*.5);
+ const s2=side*cr-up*sr,u2=side*sr+up*cr;
+ const f=H*1.05;
+ return{x:W/2+s2/fwd*f,y:H*.52-u2/fwd*f,d:fwd,s:f/fwd};}
+
+function sky(t){const g=ctx.createLinearGradient(0,0,0,H);
+ g.addColorStop(0,'#131f42');g.addColorStop(.42,'#263b68');g.addColorStop(.62,'#7a4a6e');
+ g.addColorStop(.74,'#e2703a');g.addColorStop(.8,'#3a4a72');g.addColorStop(1,'#1c2a4a');
+ ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ // stars + moon + aurora ribbons
+ ctx.fillStyle='rgba(255,255,255,.85)';
+ for(let i=0;i<130;i++){const sx=(i*173.3)%W,sy=(i*97.7)%(H*.42);
+  ctx.globalAlpha=.35+.65*Math.abs(Math.sin(t*.7+i));ctx.fillRect(sx,sy,2,2);}
+ ctx.globalAlpha=1;ctx.fillStyle='#f4f7ff';ctx.beginPath();
+ ctx.arc(W*.82,H*.14,26,0,7);ctx.fill();ctx.fillStyle='#263b68';ctx.beginPath();
+ ctx.arc(W*.82+12,H*.13,22,0,7);ctx.fill();
+ for(let r=0;r<3;r++){ctx.beginPath();
+  for(let x=0;x<=W;x+=24){const y=H*(.10+r*.05)+Math.sin(x*.004+t*.5+r*2)*26+Math.sin(x*.011-t*.3)*10;
+   x?ctx.lineTo(x,y):ctx.moveTo(x,y);}
+  ctx.strokeStyle=['rgba(73,245,180,.30)','rgba(73,245,255,.22)','rgba(180,120,255,.18)'][r];
+  ctx.lineWidth=16-r*4;ctx.stroke();}
+ // distant snow peaks silhouette
+ ctx.fillStyle='#33477a';ctx.beginPath();ctx.moveTo(0,H*.66);
+ for(let x=0;x<=W;x+=40){const off=((x/W*9+P.heading*2.2)%1+1)%1;
+  ctx.lineTo(x,H*.66-Math.abs(Math.sin(x*.008+P.heading*3))*H*.13);}
+ ctx.lineTo(W,H*.7);ctx.lineTo(0,H*.7);ctx.fill();
+ ctx.fillStyle='rgba(234,248,255,.8)';
+ for(let x=20;x<W;x+=160){const y=H*.66-Math.abs(Math.sin(x*.008+P.heading*3))*H*.13;
+  ctx.beginPath();ctx.moveTo(x-16,y+18);ctx.lineTo(x,y);ctx.lineTo(x+16,y+18);ctx.fill();}}
+
+function poly(pts,fill){ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+ ctx.closePath();ctx.fillStyle=fill;ctx.fill();}
+
+
+function terrain(){ // heightfield quads, painter-sorted far to near
+ const step=145,range=2400,cells=[];
+ const gx=Math.round(P.x/step),gz=Math.round(P.z/step);
+ for(let i=-17;i<17;i++)for(let j=-17;j<17;j++){
+  const x=(gx+i)*step,z=(gz+j)*step;
+  const d=Math.hypot(x-P.x,z-P.z);if(d>range)continue;
+  cells.push({x,z,d});}
+ cells.sort((a,b)=>b.d-a.d);
+ for(const c of cells){const x=c.x,z=c.z;
+  const p1=project(x,groundH(x,z),z),p2=project(x+step,groundH(x+step,z),z),
+        p3=project(x+step,groundH(x+step,z+step),z+step),p4=project(x,groundH(x,z+step),z+step);
+  if(!p1||!p2||!p3||!p4)continue;
+  const h=(groundH(x,z)+groundH(x+step,z+step))/2;
+  const lakeD=Math.hypot((x+step/2-LAKE.x)/LAKE.rx,(z+step/2-LAKE.z)/LAKE.rz);
+  let col;
+  if(lakeD<1)col='#167d99';
+  else if(h>215)col='#cfe4f7';
+  else if(h>150)col='#52698a';
+  else if(h>95)col='#2e5d50';
+  else col='#3d6b4f';
+  poly([p1,p2,p3,p4],col);
+  const fog=Math.min(.72,c.d/range*.8);
+  ctx.fillStyle='rgba(38,59,104,'+fog+')';
+  ctx.beginPath();[p1,p2,p3,p4].forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+  ctx.closePath();ctx.fill();}
+ const lp=project(LAKE.x,10,LAKE.z);
+ if(lp){const g=ctx.createRadialGradient(lp.x,lp.y,4,lp.x,lp.y,lp.s*LAKE.rx*.9);
+  g.addColorStop(0,'rgba(255,122,40,.35)');g.addColorStop(.5,'rgba(73,245,255,.12)');
+  g.addColorStop(1,'rgba(0,0,0,0)');ctx.fillStyle=g;
+  ctx.beginPath();ctx.ellipse(lp.x,lp.y,lp.s*LAKE.rx*.9,lp.s*LAKE.rz*.55,0,0,7);ctx.fill();}}
+
+function drawTrees(){const vis=[];
+ for(const t of trees){const d=Math.hypot(t.x-P.x,t.z-P.z);if(d<1500)vis.push({t,d});}
+ vis.sort((a,b)=>b.d-a.d);
+ for(const{t}of vis){const base=project(t.x,groundH(t.x,t.z),t.z);if(!base)continue;
+  const hgt=34*t.s*base.s;if(hgt<3)continue;
+  const burning=fires.some(f=>f.hp>0&&Math.hypot(t.x-f.x,t.z-f.z)<f.r);
+  ctx.fillStyle=burning?'#3a2418':'#173d2e';
+  ctx.beginPath();ctx.moveTo(base.x-hgt*.32,base.y);ctx.lineTo(base.x,base.y-hgt);
+  ctx.lineTo(base.x+hgt*.32,base.y);ctx.fill();
+  ctx.fillStyle=burning?'rgba(255,90,22,.85)':'rgba(234,248,255,.55)';
+  ctx.beginPath();ctx.moveTo(base.x-hgt*.13,base.y-hgt*.72);ctx.lineTo(base.x,base.y-hgt);
+  ctx.lineTo(base.x+hgt*.13,base.y-hgt*.72);ctx.fill();}}
+
+function drawVillage(){for(const h of houses){
+ const p=project(h.x,groundH(h.x,h.z),h.z);if(!p||p.d>2200)continue;
+ const w=h.w*p.s,hh=h.h*p.s;if(w<2)continue;
+ ctx.fillStyle='#4a3a34';ctx.fillRect(p.x-w/2,p.y-hh,w,hh);
+ ctx.fillStyle='#eaf8ff';ctx.beginPath();ctx.moveTo(p.x-w*.62,p.y-hh);
+ ctx.lineTo(p.x,p.y-hh-hh*.55);ctx.lineTo(p.x+w*.62,p.y-hh);ctx.fill();
+ if(h.lit){ctx.fillStyle='#ffd23f';
+  ctx.fillRect(p.x-w*.28,p.y-hh*.68,Math.max(2,w*.16),Math.max(2,hh*.24));
+  ctx.fillRect(p.x+w*.12,p.y-hh*.68,Math.max(2,w*.16),Math.max(2,hh*.24));}}
+ // church tower with blinking beacon
+ const tp=project(VILLAGE.x,groundH(VILLAGE.x,VILLAGE.z),VILLAGE.z);
+ if(tp&&tp.d<2200){const w=26*tp.s,h=95*tp.s;
+  ctx.fillStyle='#5a463c';ctx.fillRect(tp.x-w/2,tp.y-h,w,h);
+  ctx.fillStyle='#263b68';ctx.beginPath();ctx.moveTo(tp.x-w*.7,tp.y-h);
+  ctx.lineTo(tp.x,tp.y-h-46*tp.s);ctx.lineTo(tp.x+w*.7,tp.y-h);ctx.fill();
+  if(Math.sin(performance.now()*.004)>0){ctx.fillStyle='#ff3b30';
+   ctx.beginPath();ctx.arc(tp.x,tp.y-h-46*tp.s,Math.max(2,4*tp.s),0,7);ctx.fill();}}}
+
+function drawRunway(t){const a=RUNWAY.ang,dx=Math.sin(a),dz=Math.cos(a),px=dz,pz=-dx;
+ const c=(s,o)=>project(RUNWAY.x+dx*s+px*o,12,RUNWAY.z+dz*s+pz*o);
+ const p1=c(-RUNWAY.len/2,-RUNWAY.wid/2),p2=c(-RUNWAY.len/2,RUNWAY.wid/2),
+       p3=c(RUNWAY.len/2,RUNWAY.wid/2),p4=c(RUNWAY.len/2,-RUNWAY.wid/2);
+ if(p1&&p2&&p3&&p4){poly([p1,p2,p3,p4],'#2b2f38');
+  ctx.strokeStyle='#eaf8ff';ctx.lineWidth=2;ctx.setLineDash([14,18]);
+  const m1=c(-RUNWAY.len/2,0),m2=c(RUNWAY.len/2,0);
+  ctx.beginPath();ctx.moveTo(m1.x,m1.y);ctx.lineTo(m2.x,m2.y);ctx.stroke();ctx.setLineDash([]);
+  for(let s=-RUNWAY.len/2;s<=RUNWAY.len/2;s+=90)for(const o of[-RUNWAY.wid/2,RUNWAY.wid/2]){
+   const lp=c(s,o);if(!lp)continue;
+   ctx.fillStyle=(Math.sin(t*3+s*.02)>0)?'#49f5ff':'#ffd23f';
+   ctx.beginPath();ctx.arc(lp.x,lp.y,Math.max(1.6,3.4*lp.s),0,7);ctx.fill();}}
+ // approach glidepath lights
+ for(let i=1;i<=5;i++){const gp=c(-RUNWAY.len/2-i*110,0);if(!gp)continue;
+  ctx.fillStyle=i%2?'#ff5a16':'#49f5ff';ctx.beginPath();
+  ctx.arc(gp.x,gp.y,Math.max(1.5,3*gp.s),0,7);ctx.fill();}}
+
+function drawFires(t){for(const f of fires){if(f.hp<=0)continue;
+ const p=project(f.x,groundH(f.x,f.z),f.z);if(!p)continue;
+ const R=f.r*p.s*(f.hp/100);
+ const g=ctx.createRadialGradient(p.x,p.y,2,p.x,p.y,R*1.05);
+ g.addColorStop(0,'rgba(255,227,147,.85)');g.addColorStop(.35,'rgba(255,90,22,.5)');
+ g.addColorStop(1,'rgba(255,60,10,0)');ctx.fillStyle=g;
+ ctx.beginPath();ctx.ellipse(p.x,p.y,R*1.05,R*.45,0,0,7);ctx.fill();
+ // flame tongues
+ for(let i=0;i<26;i++){const a=i/26*6.283+Math.sin(t*2+i)*.2;
+  const fx=p.x+Math.cos(a)*R*.72,fy=p.y+Math.sin(a)*R*.3;
+  const fh=(26+22*Math.sin(t*7+i*2.4))*p.s*(f.hp/100);
+  if(fh<2)continue;
+  ctx.fillStyle=i%3?'#ff5a16':'#ffe393';ctx.beginPath();
+  ctx.moveTo(fx-7*p.s,fy);ctx.quadraticCurveTo(fx,fy-fh,fx+7*p.s,fy);ctx.fill();}
+ // label + hp bar
+ ctx.font='bold '+Math.max(11,15*p.s)+'px Arial';ctx.textAlign='center';
+ ctx.fillStyle='#fff';ctx.fillText('🔥 '+f.name+'  '+Math.round(f.hp)+'%',p.x,p.y-R*.62-16);
+ ctx.fillStyle='rgba(0,0,0,.55)';ctx.fillRect(p.x-52,p.y-R*.62-12,104,7);
+ ctx.fillStyle='#ff5a16';ctx.fillRect(p.x-52,p.y-R*.62-12,104*f.hp/100,7);}}
+
+function drawGates(t){for(const g of gates){
+ const p=project(g.x,60,g.z);if(!p)continue;const R=95*p.s;
+ ctx.strokeStyle='rgba(73,245,255,'+(.65+.35*Math.sin(t*4))+')';
+ ctx.lineWidth=Math.max(2,5*p.s);ctx.beginPath();
+ ctx.ellipse(p.x,p.y,R,R*.42,0,0,7);ctx.stroke();
+ ctx.font='bold '+Math.max(11,16*p.s)+'px Arial';ctx.textAlign='center';
+ ctx.fillStyle='#49f5ff';ctx.fillText('SCOOP GATE',p.x,p.y-R*.42-8);}}
+
+function drawParticles(dt){ // water drops, splashes, smoke, sparks
+ for(const d of drops){const p=project(d.x,d.y,d.z);if(!p)continue;
+  ctx.fillStyle='rgba(234,248,255,.92)';
+  ctx.beginPath();ctx.ellipse(p.x,p.y,26*p.s,44*p.s,0,0,7);ctx.fill();
+  ctx.fillStyle='rgba(73,245,255,.5)';
+  ctx.beginPath();ctx.ellipse(p.x,p.y+16*p.s,34*p.s,20*p.s,0,0,7);ctx.fill();}
+ for(const s of splashes){const p=project(s.x,s.y,s.z);if(!p)continue;
+  ctx.strokeStyle='rgba(234,248,255,'+Math.max(0,.9-s.life)+')';ctx.lineWidth=3;
+  ctx.beginPath();ctx.ellipse(p.x,p.y,(30+s.life*150)*p.s,(12+s.life*55)*p.s,0,0,7);ctx.stroke();}
+ for(const s of smoke){const p=project(s.x,s.y,s.z);if(!p)continue;
+  ctx.fillStyle='rgba(40,36,44,'+Math.max(0,.16-s.life*.025)+')';
+  ctx.beginPath();ctx.arc(p.x,p.y,Math.min(90,(16+s.life*13)*p.s),0,7);ctx.fill();}
+ for(const s of sparks){const p=project(s.x,s.y,s.z);if(!p)continue;
+  ctx.fillStyle='#ffb347';ctx.fillRect(p.x,p.y,2.4,2.4);}}
+
+function drawPlane(t){if(P.cam===1)return drawCockpit(t);
+ const cx=W/2+(Math.random()-.5)*shake,cy=H*.60+(Math.random()-.5)*shake;
+ const s=Math.min(W,H)/650; // plane fills ~35% of frame
+ ctx.save();ctx.translate(cx,cy);ctx.rotate(P.roll*.85);ctx.scale(s,s);
+ // spray from scoops when low over lake
+ if(scooping){ctx.fillStyle='rgba(234,248,255,.85)';
+  for(const sx of[-95,95]){ctx.beginPath();ctx.ellipse(sx,86,26,52,.4*Math.sign(sx),0,7);ctx.fill();}}
+ // main wing (high wing, yellow with white tips)
+ poly2([[-215,18],[-58,-16],[58,-16],[215,18],[205,34],[60,12],[-60,12],[-205,34]],'#f5b921');
+ poly2([[-215,18],[-168,6],[-160,24],[-205,34]],'#ffffff');
+ poly2([[215,18],[168,6],[160,24],[205,34]],'#ffffff');
+ ctx.fillStyle='#263b68';ctx.fillRect(-215,26,430,5); // wing stripe
+ // twin engines on top of wing + spinning props
+ for(const ex of[-105,105]){
+  poly2([[ex-24,-34],[ex+24,-34],[ex+19,16],[ex-19,16]],'#ffd23f');
+  ctx.fillStyle='#263b68';ctx.beginPath();ctx.ellipse(ex,-36,15,9,0,0,7);ctx.fill();
+  ctx.save();ctx.translate(ex,-40);ctx.rotate(t*46+(ex>0?1.3:0));
+  ctx.fillStyle='rgba(30,30,40,.88)';
+  ctx.beginPath();ctx.ellipse(0,-34,5,36,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(0,34,5,36,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(-34,0,36,5,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(34,0,36,5,0,0,7);ctx.fill();
+  ctx.fillStyle='#ffd23f';ctx.beginPath();ctx.arc(0,0,8,0,7);ctx.fill();ctx.restore();
+  ctx.strokeStyle='rgba(255,255,255,.20)';ctx.lineWidth=3;
+  ctx.beginPath();ctx.arc(ex,-40,58,0,7);ctx.stroke();}
+ // fuselage (boat hull for water scooping)
+ poly2([[-46,-6],[46,-6],[58,52],[30,96],[0,108],[-30,96],[-58,52]],'#ffd23f');
+ poly2([[-46,-6],[46,-6],[50,26],[-50,26]],'#ffffff');
+ ctx.fillStyle='#ff5a16';ctx.fillRect(-54,44,108,10); // rescue stripe
+ // cockpit glass with lit instruments glow
+ poly2([[-34,-4],[34,-4],[28,22],[-28,22]],'#173a5e');
+ ctx.fillStyle='rgba(73,245,255,.75)';
+ for(let i=0;i<5;i++)ctx.fillRect(-24+i*11,10,7,5);
+ ctx.fillStyle='rgba(255,210,63,.9)';ctx.fillRect(-6,16,12,4);
+ // twin tail fins
+ for(const tx of[-52,52]){poly2([[tx-8,52],[tx+16,8],[tx+24,52]],'#f5b921');
+  ctx.fillStyle='#ff5a16';ctx.fillRect(tx+2,26,12,7);}
+ poly2([[-78,58],[78,58],[70,72],[-70,72]],'#f5b921'); // tailplane
+ // water tank doors + gear
+ ctx.fillStyle='#8a6d1f';ctx.fillRect(-26,86,52,12);
+ if(P.gear){ctx.strokeStyle='#222';ctx.lineWidth=6;
+  for(const gx of[-40,40]){ctx.beginPath();ctx.moveTo(gx,92);ctx.lineTo(gx,126);ctx.stroke();
+   ctx.fillStyle='#16161c';ctx.beginPath();ctx.arc(gx,134,13,0,7);ctx.fill();
+   ctx.fillStyle='#c9d4e6';ctx.beginPath();ctx.arc(gx,134,5,0,7);ctx.fill();}}
+ // nav lights: red left, green right, white strobe
+ const blink=Math.sin(t*6)>0;
+ ctx.fillStyle=blink?'#ff3b30':'#7a1712';ctx.beginPath();ctx.arc(-212,24,7,0,7);ctx.fill();
+ ctx.fillStyle=blink?'#2bff88':'#0d6e3a';ctx.beginPath();ctx.arc(212,24,7,0,7);ctx.fill();
+ if(Math.sin(t*9)>.82){ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(0,104,8,0,7);ctx.fill();}
+ ctx.restore();}
+function poly2(pts,fill){ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+ ctx.closePath();ctx.fillStyle=fill;ctx.fill();}
+
+function drawCockpit(t){ // cockpit view: nose, wing roots, lit panel
+ const s=Math.min(W,H)/560;ctx.save();ctx.translate(W/2,H);ctx.scale(s,s);
+ poly2([[-70,0],[-34,-150],[34,-150],[70,0]],'#ffd23f');       // nose
+ poly2([[-34,-150],[34,-150],[22,-196],[-22,-196]],'#f5b921');
+ ctx.fillStyle='#ff5a16';ctx.fillRect(-52,-70,104,12);
+ poly2([[-560,-40],[-70,-6],[-70,0],[-560,0]],'#f5b921');      // left wing root
+ poly2([[560,-40],[70,-6],[70,0],[560,0]],'#f5b921');
+ for(const ex of[-215,215]){ctx.fillStyle='#ffd23f';
+  ctx.beginPath();ctx.ellipse(ex,-58,42,30,0,0,7);ctx.fill();
+  ctx.save();ctx.translate(ex,-66);ctx.rotate(t*46);
+  ctx.fillStyle='rgba(30,30,40,.85)';
+  ctx.beginPath();ctx.ellipse(0,-52,6,54,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(0,52,6,54,0,0,7);ctx.fill();ctx.restore();}
+ // instrument panel
+ ctx.fillStyle='#101623';ctx.fillRect(-300,-128,600,128);
+ ctx.strokeStyle='#49f5ff';ctx.lineWidth=2;ctx.strokeRect(-300,-128,600,128);
+ const gauges=[['SPD',Math.round(P.speed*3.6),'#49f5ff'],['ALT',Math.round(P.y),'#ffd23f'],
+  ['HDG',String(Math.round(((P.heading*180/Math.PI)%360+360)%360)).padStart(3,'0'),'#2bff88'],
+  ['H2O',Math.round(P.water/60)+'%','#49f5ff'],['FUEL',Math.round(P.fuel)+'%','#ff9f43']];
+ gauges.forEach((g,i)=>{const gx=-240+i*120;
+  ctx.strokeStyle=g[2];ctx.beginPath();ctx.arc(gx,-74,40,0,7);ctx.stroke();
+  ctx.fillStyle=g[2];ctx.font='bold 21px Arial';ctx.textAlign='center';
+  ctx.fillText(g[1],gx,-68);ctx.font='12px Arial';ctx.fillText(g[0],gx,-46);});
+ // artificial horizon
+ ctx.save();ctx.translate(0,-74);ctx.rotate(-P.roll*.8);
+ ctx.fillStyle='#2a6db0';ctx.fillRect(-34,-34,68,34);
+ ctx.fillStyle='#7a4a26';ctx.fillRect(-34,0,68,34);ctx.restore();
+ ctx.strokeStyle='#fff';ctx.beginPath();ctx.arc(0,-74,36,0,7);ctx.stroke();
+ ctx.restore();}
+
+let scooping=false;
+function hud(t){ctx.textAlign='left';
+ // objective panel
+ ctx.fillStyle='rgba(8,18,38,.72)';rr(12,12,405,86,10);ctx.fill();
+ ctx.strokeStyle='#49f5ff';ctx.stroke();
+ ctx.fillStyle='#ffd23f';ctx.font='bold 17px Arial';
+ ctx.fillText('🔥 FIREBREAK — Last Flight Before Dark',24,38);
+ ctx.fillStyle='#dff6ff';ctx.font='14px Arial';
+ const left=fires.filter(f=>f.hp>0).length;
+ ctx.fillText('Mission: put out '+left+' fire'+(left===1?'':'s')+' · save the village',24,60);
+ ctx.fillText('Score '+score+' · ⏱ '+Math.floor(timeLeft/60)+':'+
+  String(Math.floor(timeLeft%60)).padStart(2,'0')+' to dark · Hull '+Math.round(P.hull)+'%',24,82);
+ // heading compass tape
+ const hdg=((P.heading*180/Math.PI)%360+360)%360;
+ ctx.fillStyle='rgba(8,18,38,.72)';rr(W/2-190,12,380,40,10);ctx.fill();
+ ctx.strokeStyle='#49f5ff';ctx.stroke();ctx.textAlign='center';
+ for(let d=-60;d<=60;d+=15){const hd=Math.round((hdg+d+360)%360);
+  const x=W/2+d*3;ctx.fillStyle=d===0?'#ffd23f':'#dff6ff';ctx.font='bold 14px Arial';
+  ctx.fillText(hd%90===0?['N','E','S','W'][hd/90]:String(hd),x,38);}
+ ctx.fillStyle='#ff5a16';ctx.beginPath();ctx.moveTo(W/2-7,12);ctx.lineTo(W/2+7,12);
+ ctx.lineTo(W/2,24);ctx.fill();
+ // speed tape (left) + altitude tape (right)
+ tape(18,H*.32,'SPD',Math.round(P.speed*3.6),'km/h','#49f5ff');
+ tape(W-118,H*.44,'ALT',Math.round(P.y),'m','#ffd23f');
+ // water gauge bottom centre
+ const bw=Math.min(520,W*.5),bx=W/2-bw/2,by=P.cam?H-215:H-64;
+ ctx.fillStyle='rgba(8,18,38,.78)';rr(bx-12,by-30,bw+24,72,12);ctx.fill();
+ ctx.strokeStyle='#49f5ff';ctx.stroke();
+ ctx.fillStyle='#dff6ff';ctx.font='bold 15px Arial';ctx.textAlign='center';
+ ctx.fillText('💧 WATER '+Math.round(P.water).toLocaleString()+' / 6,000 L'+
+  (P.half?'   [HALF DROP 3,000 L]':'   [FULL DROP]')+(scooping?'   SCOOPING…':''),W/2,by-10);
+ ctx.fillStyle='#123';rr(bx,by,bw,20,8);ctx.fill();
+ const wg=ctx.createLinearGradient(bx,0,bx+bw,0);
+ wg.addColorStop(0,'#167d99');wg.addColorStop(1,'#49f5ff');
+ ctx.fillStyle=wg;rr(bx,by,bw*P.water/6000,20,8);ctx.fill();
+ // target arrow to nearest fire / lake
+ const tgt=P.water>800?fires.filter(f=>f.hp>0)
+   .sort((a,b)=>Math.hypot(a.x-P.x,a.z-P.z)-Math.hypot(b.x-P.x,b.z-P.z))[0]:LAKE;
+ if(tgt){const ang=Math.atan2(tgt.x-P.x,tgt.z-P.z)-P.heading;
+  const dist=Math.round(Math.hypot(tgt.x-P.x,tgt.z-P.z));
+  ctx.save();ctx.translate(W/2,H*.24);ctx.rotate(ang);
+  ctx.fillStyle=P.water>800?'#ff5a16':'#49f5ff';ctx.beginPath();
+  ctx.moveTo(0,-26);ctx.lineTo(13,12);ctx.lineTo(0,4);ctx.lineTo(-13,12);ctx.fill();ctx.restore();
+  ctx.fillStyle='#fff';ctx.font='bold 14px Arial';
+  ctx.fillText((tgt.name||'Lake — scoop here')+' · '+dist+' m',W/2,H*.24+42);}
+ // drop predictor ring on the ground
+ if(P.water>0&&started){let px=P.x,pz=P.z,py=P.y,vy=-4;
+  const vx=Math.sin(P.heading)*P.speed,vz=Math.cos(P.heading)*P.speed;
+  for(let i=0;i<200&&py>groundH(px,pz);i++){px+=vx*.05;pz+=vz*.05;vy-=9.8*.05;py+=vy*.05;}
+  const pp=project(px,groundH(px,pz)+2,pz);
+  if(pp){ctx.strokeStyle='#49f5ff';ctx.lineWidth=3;ctx.beginPath();
+   ctx.ellipse(pp.x,pp.y,Math.min(120,52*pp.s),Math.min(46,20*pp.s),0,0,7);ctx.stroke();
+   ctx.fillStyle='#49f5ff';ctx.font='bold 13px Arial';
+   ctx.fillText('DROP POINT',pp.x,pp.y-24*pp.s-6);}}
+ minimap();
+ if(msgT>0){ctx.textAlign='center';ctx.fillStyle='rgba(8,18,38,.8)';
+  rr(W/2-280,H*.15,560,44,12);ctx.fill();ctx.strokeStyle='#ffd23f';ctx.stroke();
+  ctx.fillStyle='#ffe393';ctx.font='bold 19px Arial';ctx.fillText(msg,W/2,H*.15+29);}
+ if(paused)banner('⏸ PAUSED — P to resume');
+ if(P.dead)banner('💥 CRASHED — press R to fly again');
+ if(!started)banner('FIREBREAK\nScoop the lake. Douse the fires. Save the village.\nPress FLY or any key');}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function tape(x,y,label,val,unit,col){ctx.fillStyle='rgba(8,18,38,.72)';
+ rr(x,y,100,118,10);ctx.fill();ctx.strokeStyle=col;ctx.stroke();
+ ctx.textAlign='center';ctx.fillStyle=col;ctx.font='bold 14px Arial';
+ ctx.fillText(label,x+50,y+26);ctx.fillStyle='#fff';ctx.font='bold 34px Arial';
+ ctx.fillText(val,x+50,y+68);ctx.font='13px Arial';ctx.fillStyle='#dff6ff';
+ ctx.fillText(unit,x+50,y+92);
+ for(let i=0;i<5;i++){ctx.fillStyle=i<3?col:'#335';
+  ctx.fillRect(x+16+i*15,y+100,10,7);}}
+function banner(txt){ctx.fillStyle='rgba(5,10,24,.55)';ctx.fillRect(0,0,W,H);
+ ctx.fillStyle='#ffe393';ctx.textAlign='center';ctx.font='bold 34px Arial';
+ txt.split('\n').forEach((l,i)=>ctx.fillText(l,W/2,H*.42+i*46));}
+function minimap(){const mw=150,mx=W-mw-14,my=60,sc=mw/6400;
+ ctx.fillStyle='rgba(8,18,38,.75)';rr(mx,my,mw,mw,10);ctx.fill();
+ ctx.strokeStyle='#49f5ff';ctx.stroke();
+ const mp=(x,z)=>[mx+mw/2+x*sc,my+mw/2-z*sc];
+ let p=mp(LAKE.x,LAKE.z);ctx.fillStyle='#167d99';ctx.beginPath();
+ ctx.ellipse(p[0],p[1],LAKE.rx*sc,LAKE.rz*sc,0,0,7);ctx.fill();
+ p=mp(VILLAGE.x,VILLAGE.z);ctx.fillStyle='#ffd23f';ctx.fillRect(p[0]-3,p[1]-3,6,6);
+ p=mp(RUNWAY.x,RUNWAY.z);ctx.strokeStyle='#eaf8ff';ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(p[0]-8,p[1]+8);ctx.lineTo(p[0]+8,p[1]-8);ctx.stroke();
+ for(const f of fires)if(f.hp>0){p=mp(f.x,f.z);ctx.fillStyle='#ff5a16';
+  ctx.beginPath();ctx.arc(p[0],p[1],4+f.hp/22,0,7);ctx.fill();}
+ p=mp(P.x,P.z);ctx.save();ctx.translate(p[0],p[1]);ctx.rotate(P.heading);
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(0,-8);ctx.lineTo(6,7);ctx.lineTo(-6,7);
+ ctx.fill();ctx.restore();
+ ctx.fillStyle='#dff6ff';ctx.font='11px Arial';ctx.textAlign='left';
+ ctx.fillText('MAP 🔥💧✈',mx+6,my+mw-7);}
+
+function update(dt,t){if(!started||paused||P.dead)return;
+ timeLeft=Math.max(0,timeLeft-dt);
+ // controls
+ const pitchIn=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+ const rollIn=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0);
+ P.pitch+= (pitchIn*.55-P.pitch)*dt*2.4;
+ P.roll += (rollIn*.95-P.roll)*dt*2.6;
+ P.heading+=Math.sin(P.roll)*dt*.62;
+ const boost=keys.ShiftLeft||keys.ShiftRight;
+ P.throttle=Math.min(1,Math.max(.25,P.throttle+(boost?dt*.5:-dt*.12)));
+ const target=34+P.throttle*58+(P.water>3000?-5:0);
+ P.speed+=(target-P.speed)*dt*.7;
+ P.x+=Math.sin(P.heading)*P.speed*dt;
+ P.z+=Math.cos(P.heading)*P.speed*dt;
+ P.y+=Math.sin(P.pitch)*P.speed*dt*.85+(34-P.speed)*dt*.22;
+ const gh=groundH(P.x,P.z);
+ const overLake=Math.hypot((P.x-LAKE.x)/LAKE.rx,(P.z-LAKE.z)/LAKE.rz)<1;
+ scooping=overLake&&P.y<42&&P.y>4&&P.water<6000;
+ if(scooping){P.water=Math.min(6000,P.water+1500*dt);shake=3;
+  if(Math.random()<.5)splashes.push({x:P.x,z:P.z,y:10,life:0});
+  if(P.water>=6000){msg='Tank full — 6,000 L! Go douse a fire.';msgT=3;beep(880,.3,'sine',.1);}}
+ else shake=Math.max(0,shake-dt*8);
+ // runway landing: refuel + repair
+ const rd=Math.hypot(P.x-RUNWAY.x,P.z-RUNWAY.z);
+ P.landed=P.gear&&rd<420&&P.y<30;
+ if(P.landed){P.y=Math.max(16,P.y);P.fuel=Math.min(100,P.fuel+22*dt);
+  P.hull=Math.min(100,P.hull+16*dt);
+  if(Math.random()<dt*2){msg='On the runway — refuelling & repairing…';msgT=1.2;}}
+ P.fuel=Math.max(0,P.fuel-dt*.55);
+ if(P.fuel<=0){P.pitch-=.25*dt;msg='OUT OF FUEL — glide to the runway!';msgT=1;}
+ // crash / ceiling / bounds
+ if(P.y<gh+7&&!overLake&&!P.landed){P.dead=true;shake=16;noiseBurst(1,.4);
+  msg='Crashed into the terrain.';msgT=6;}
+ if(overLake&&P.y<5){P.dead=true;msg='Ditched in the lake.';msgT=6;noiseBurst(1,.4);}
+ P.y=Math.min(900,P.y);
+ P.x=Math.max(-2900,Math.min(2900,P.x));P.z=Math.max(-2900,Math.min(2900,P.z));
+ // heat damage near fires
+ for(const f of fires)if(f.hp>0&&Math.hypot(P.x-f.x,P.z-f.z)<f.r&&P.y<gh+150){
+  P.hull-=dt*4;shake=Math.max(shake,2.5);
+  if(Math.random()<dt*1.5){msg='🔥 Heat warning — hull '+Math.round(P.hull)+'%!';msgT=1.4;beep(1180,.15,'square',.05);}}
+ if(P.hull<=0){P.dead=true;msg='Hull failed in the heat.';msgT=6;}
+ // water drops fall + douse
+ for(const d of drops){d.life+=dt;d.vy-=9.8*dt;
+  d.x+=d.vx*dt;d.z+=d.vz*dt;d.y+=d.vy*dt;
+  if(d.y<=groundH(d.x,d.z)+4){d.done=true;splashes.push({x:d.x,z:d.z,y:d.y,life:0});
+   noiseBurst(.5,.2);let hit=false;
+   for(const f of fires)if(f.hp>0&&Math.hypot(d.x-f.x,d.z-f.z)<f.r+90){
+    const dmg=d.amt/6000*55;f.hp=Math.max(0,f.hp-dmg);hit=true;
+    score+=Math.round(dmg*10);
+    msg=f.hp<=0?'✅ '+f.name+' OUT! +'+Math.round(dmg*10):'💧 '+f.name+' down to '+Math.round(f.hp)+'%';
+    msgT=3.5;beep(f.hp<=0?990:660,.35,'sine',.12);}
+   if(!hit){msg='Missed — watch the cyan DROP POINT ring.';msgT=2.5;}
+   if(fires.every(f=>f.hp<=0)){score+=Math.round(timeLeft)*2;
+    msg='🏆 ALL FIRES OUT — village saved! Score '+score;msgT=12;beep(1320,.8,'sine',.14);}}}
+ drops=drops.filter(d=>!d.done);
+ // fire spread + particles
+ for(const f of fires)if(f.hp>0){f.hp=Math.min(100,f.hp+dt*.55); // wind feeds it
+  if(Math.random()<dt*22)smoke.push({x:f.x+(Math.random()-.5)*f.r,z:f.z+(Math.random()-.5)*f.r,
+   y:groundH(f.x,f.z)+50,life:0});
+  if(Math.random()<dt*30)sparks.push({x:f.x+(Math.random()-.5)*f.r*1.4,
+   z:f.z+(Math.random()-.5)*f.r*1.4,y:groundH(f.x,f.z)+20+Math.random()*70,life:0});}
+ for(const s of splashes)s.life+=dt;splashes=splashes.filter(s=>s.life<1);
+ for(const s of smoke){s.life+=dt;s.y+=dt*26;s.x+=dt*14;}smoke=smoke.filter(s=>s.life<6);
+ for(const s of sparks){s.life+=dt;s.y+=dt*18;s.x+=dt*22;}sparks=sparks.filter(s=>s.life<2.4);
+ msgT=Math.max(0,msgT-dt);
+ if(engGain&&!muted){engGain.gain.value=.028+P.throttle*.05;
+  engOsc.frequency.value=58+P.throttle*66+P.speed*.25;}
+ if(timeLeft<=0&&fires.some(f=>f.hp>0)){msg='🌙 Dark — fires still burning. Press R.';msgT=8;}}
+
+// ---------- screenshot scenes (?scene=drop|scoop|return) ----------
+const scene=new URLSearchParams(location.search).get('scene');
+if(scene){started=true;document.getElementById('startBtn').style.display='none';document.getElementById('help').style.display='none';
+ if(scene==='drop'){P.x=-190;P.z=300;P.y=330;P.heading=.62;P.roll=-.3;P.water=3000;
+  drops.push({x:170,z:760,y:210,vx:30,vz:52,vy:-16,amt:3000,life:0});
+  msg='💧 3,000 L on Pine Ridge — half drop, save the rest!';msgT=99;}
+ if(scene==='scoop'){P.cam=1;P.x=LAKE.x;P.z=LAKE.z-260;P.y=34;P.heading=0;P.water=2400;
+  scooping=true;msg='Scooping the lake — tank filling…';msgT=99;}
+ if(scene==='return'){P.x=RUNWAY.x-520;P.z=RUNWAY.z-760;P.y=190;P.heading=.5;
+  P.gear=true;P.water=0;fires[0].hp=0;fires[1].hp=18;
+  msg='Gear down — runway in sight, village lights below.';msgT=99;}}
+document.getElementById('startBtn').onclick=start;
+addEventListener('keydown',()=>{if(!started)start();});
+function start(){if(started)return;started=true;audio();
+ document.getElementById('startBtn').style.display='none';
+ msg='Tank full — Space drops water on the fire ahead!';msgT=5;}
+
+let last=performance.now();
+function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;const t=now/1000;
+ if(!scene)update(dt,t);else{msgT=99;
+  for(const f of fires)if(f.hp>0&&Math.random()<.6)
+   smoke.push({x:f.x+(Math.random()-.5)*f.r,z:f.z+(Math.random()-.5)*f.r,
+    y:groundH(f.x,f.z)+60+Math.random()*90,life:Math.random()*3});
+  for(const s of smoke){s.life+=dt;s.y+=dt*20;}smoke=smoke.filter(s=>s.life<6);}
+ sky(t);terrain();drawRunway(t);drawVillage();drawTrees();
+ drawGates(t);drawFires(t);drawParticles(dt);drawPlane(t);hud(t);
+ requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+</script></body></html>
